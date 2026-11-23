@@ -366,6 +366,12 @@ class TruckPassErosion(Component):
         self._truck_num_avg = truck_num
         # self._mass_cons = 0
 
+        if "Faf0" in grid.at_node:
+            self._F_af0 = grid.at_node["Faf0"]
+        else:
+            self._F_af0 = grid.add_ones("Faf0", at="node", dtype=float)
+            self._F_af0 *= F_af0
+
         # Get depth and mass fields (if available)
         if "active__depth_coarse" in grid.at_node:
             self._Sac = grid.at_node["active__depth_coarse"]
