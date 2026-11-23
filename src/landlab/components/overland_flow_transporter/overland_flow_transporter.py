@@ -393,6 +393,8 @@ class OverlandFlowTransporter(Component):
             self._Maf[:] = self.rk4_step(self._Maf, self._step_dt)
 
             self._Maf[self.grid.nodes[0,:]] -= self._sediment_influx[self.grid.nodes[0,:]]*self._step_dt
+            self._Maf[self.grid.nodes[1:,0]] -= self._sediment_influx[self.grid.nodes[1:,0]]*self._step_dt
+            self._Maf[self.grid.nodes[1:,-1]] -= self._sediment_influx[self.grid.nodes[1:,-1]]*self._step_dt
 
         Maf_crit = self._phi_c_a*self._d95*(1-self._phi_f_a)*self._rho_s*self._area
                 
