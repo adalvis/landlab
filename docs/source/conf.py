@@ -59,7 +59,7 @@ source_suffix = ".rst"
 # source_encoding = 'utf-8-sig'
 
 linkcheck_retries = 5
-linkcheck_ignore = [r"https://csdms\.colorado\.edu/.*"]
+linkcheck_ignore = [r"https://www.geosci-model-dev.net/.*"]
 
 master_doc = "index"
 
@@ -274,7 +274,6 @@ with open(os.path.join(src_dir, "../cython-files.txt")) as fp:
 autodoc_mock_imports = [
     "richdem",
     "bmipy",
-    "importlib-resources",
     "matplotlib",
     "netcdf4",
     "pandas",
