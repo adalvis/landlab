@@ -301,7 +301,8 @@ class OverlandFlowTransporter(Component):
         slope_min = 1e-8*np.ones(len(self._slope))
         self._slope_safe = np.maximum(self._slope, slope_min)
         
-        stack_flip_ud = np.flipud(self._node_stack)
+        on_road =np.where(self._road_flag == 1)
+        stack_flip_ud = np.flipud(self._node_stack[on_road])
         n_nodes = stack_flip_ud.shape[0]
         
         self._sediment_influx[:] = 0
@@ -317,10 +318,10 @@ class OverlandFlowTransporter(Component):
         self._n_t[greater_than_Mc] = self._n_f
         self._n_t[less_than_Mc] = self._n_c + zed[less_than_Mc]*(self._n_f - self._n_c) 
 
-        y_d8 = ((self._n_t * self._unit_discharge) / np.sqrt(self._slope_safe)) ** (3/5)
+        y_d8 = ((self._n_t[on_road] * self._unit_discharge[on_road]) / np.sqrt(self._slope_safe[on_road])) ** (3/5)
 
-        z_eff = z_init + y_d8
-        self._topographic_elev[:] = z_eff
+        z_eff = z_init[on_road] + y_d8
+        self._topographic_elev[on_road] = z_eff
 
         self._fa.run_one_step()
         self._df.map_depressions()
@@ -328,10 +329,10 @@ class OverlandFlowTransporter(Component):
         q_flood = Q_flood/self.grid.dx
 
         S_flood = np.maximum(self.grid.at_node['topographic__steepest_slope'], slope_min)
-        y_flood = ((self._n_t * q_flood) / np.sqrt(S_flood)) ** (3/5)
+        y_flood = ((self._n_t[on_road] * q_flood[on_road]) / np.sqrt(S_flood[on_road])) ** (3/5)
 
         ## Step 3: Restore z
-        self._topographic_elev[:] = z_init
+        self._topographic_elev[on_road] = z_init[on_road]
 
         K = 10**(-4.348) / (self._rho_s * self._d50**0.811)
         A = self._rho_w * self._g * S_flood**0.7 *\
