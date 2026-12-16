@@ -32,17 +32,17 @@ class OverlandFlowTransporter(Component):
             "dtype": float,
             "intent": "out",
             "optional": False,
-            "units": "m**3/time",
+            "units": "kg/time",
             "mapping": "node",
-            "doc": "Volumetric incoming streamwise sediment transport rate",
+            "doc": "Mass incoming streamwise sediment transport rate",
         },
         "sediment__mass_outflux": {
             "dtype": float,
             "intent": "out",
             "optional": False,
-            "units": "m**3/time",
+            "units": "kg/time",
             "mapping": "node",
-            "doc": "Volumetric outgoing streamwise sediment transport rate",
+            "doc": "Mass outgoing streamwise sediment transport rate",
         },
         "flow__upstream_node_order": {
             "dtype": int,
@@ -59,14 +59,6 @@ class OverlandFlowTransporter(Component):
             "units": "-",
             "mapping": "node",
             "doc": "Node array of receivers (node that receives flow from current node)",
-        },
-        "sediment__rate_of_change": {
-            "dtype": float,
-            "intent": "out",
-            "optional": False,
-            "units": "m/time",
-            "mapping": "node",
-            "doc": "Time rate of change of sediment thickness",
         },
         "surface_water__discharge": {
             "dtype": float,
@@ -162,19 +154,10 @@ class OverlandFlowTransporter(Component):
             "dtype": float,
             "intent": "out",
             "optional": False,
-            "units": "m",
+            "units": "Pa",
             "mapping": "node",
             "doc": "Shear stress at node",
         },
-        "transport__capacity": {
-            "dtype": float,
-            "intent": "out",
-            "optional": False,
-            "units": "m**3/time",
-            "mapping": "node",
-            "doc": "Sediment transport capacity",
-        },
-
 
     }
 
@@ -183,11 +166,15 @@ class OverlandFlowTransporter(Component):
         grid,
         n_c=0.05,
         n_f=0.015,
+        n_t_ditch=0.05,
+        n_f_ditch=0.05,
         rho_w=1000,
         rho_s=2650,
         g=9.81,
-        d50=2e-4, # this is so small, originally d50 = 1.8e-5
+        d50=2e-4,
+        d50_ditch=0.001,
         tau_c=0.178,
+        tau_c_ditch=0.567,
         porosity_f = 0.35,
         porosity_c = 0.35,
         longitudinal_slope = 0.125,
@@ -216,6 +203,8 @@ class OverlandFlowTransporter(Component):
             The median grain size (d50) of the surface's material [m]
         tau_c : float
             The critical shear stress required to move sediment [Pa]
+        tau_c_ditch : float
+            The critical shear stress required to move sediment in the ditch [Pa]
         """
 
         super().__init__(grid)
@@ -224,11 +213,15 @@ class OverlandFlowTransporter(Component):
         # Parameters
         self._n_c = n_c
         self._n_f = n_f
+        self._n_t_ditch = n_t_ditch
+        self._n_f_ditch = n_f_ditch
         self._rho_w = rho_w
         self._rho_s = rho_s
         self._g = g
         self._d50 = d50
+        self._d50_ditch = d50_ditch
         self._tau_c = tau_c
+        self._tau_c_ditch = tau_c_ditch
         self._longitudinal_slope = longitudinal_slope
         self._d95 = d95
         self._row = row
@@ -252,7 +245,7 @@ class OverlandFlowTransporter(Component):
         if "phi_c_a" in grid.at_node:
             self._phi_c_a = grid.at_node["phi_c_a"]
         else:
-            self._phi_c_a = grid.add_zeros(
+            self._phi_c_a = grid.add_ones(
                 "phi_c_a", at="node", dtype=float
             )
             self._phi_c_a *= porosity_c
@@ -260,32 +253,25 @@ class OverlandFlowTransporter(Component):
         if "phi_f_a" in grid.at_node:
             self._phi_f_a = grid.at_node["phi_f_a"]
         else:
-            self._phi_f_a = grid.add_zeros(
+            self._phi_f_a = grid.add_ones(
                 "phi_f_a", at="node", dtype=float
             )
             self._phi_f_a *= porosity_f
         
         super().initialize_output_fields()
-        self._f_s = grid.at_node["shear_stress__partitioning"]
-        self._n_t = grid.at_node["total__roughness"]
-        self._shear_stress = grid.at_node["shear__stress"]
-        self._transport_capacity = grid.at_node["transport__capacity"]
-        self._sediment_influx = grid.at_node["sediment__mass_influx"]
-        self._sediment_outflux = grid.at_node["sediment__mass_outflux"]
-        self._dmdt = grid.at_node["sediment__rate_of_change"]
+        self.f_s = grid.at_node["shear_stress__partitioning"]
+        self.n_t = grid.at_node["total__roughness"]
+        self.shear_stress = grid.at_node["shear__stress"]
+        self.sediment_influx = grid.at_node["sediment__mass_influx"]
+        self.sediment_outflux = grid.at_node["sediment__mass_outflux"]
 
-        self._Maf_plot = [self._Maf[self.grid.nodes[self._row, :]]/self._Mac[self.grid.nodes[self._row, :]]]#self._Maf[self.grid.nodes[self._row,:]]]
-        self._t_plot = [0]
-        
-    @property
-    def shear_stress(self):
-        """The shear stress at each node"""
-        return self._shear_stress
+        self.Maf_plot = [self._Maf[self.grid.nodes[self._row, 9:]]/self._Mac[self.grid.nodes[self._row, 9:]]]
+        self.t_plot = [0]
 
     @property
     def mannings_n(self):
         """Manning's roughness at each node"""
-        return self._n_t
+        return self.n_t
 
 #%%
     ## ======================================================
@@ -293,88 +279,143 @@ class OverlandFlowTransporter(Component):
     ## ======================================================
     def dmdt(self, Maf, dt):
         z_init = self._topographic_elev.copy()
+        E = np.zeros(self.grid.number_of_nodes)
 
         # Define unit discharge for calculations
-        self._unit_discharge = self._discharge / self.grid.dx
+        self._unit_discharge = self._Q0 / self.grid.dx
 
         # Smallest allowable slope to prevent div by 0
         slope_min = 1e-8*np.ones(len(self._slope))
-        self._slope_safe = np.maximum(self._slope, slope_min)
+        self._slope_safe = np.maximum(self._S0, slope_min)
         
-        on_road =np.where(self._road_flag == 1)
-        stack_flip_ud = np.flipud(self._node_stack[on_road])
-        n_nodes = stack_flip_ud.shape[0]
+        road = np.where(self._road_flag==1)[0]
+        ditch = np.where(self._road_flag==0)[0]
+        is_side = None
+
+        self.sediment_influx[:] = 0
+        sediment_influx = self.sediment_influx.copy()
+        sediment_outflux = self.sediment_outflux.copy()
         
-        self._sediment_influx[:] = 0
-        sediment_influx = self._sediment_influx.copy()
-        sediment_outflux = self._sediment_outflux.copy()
+        ## ======================================================
+        ## Step 1: Calculate transport capacity and 
+        ## shear stress for ditch line
+        ## ======================================================
+        if ditch.size > 0:
+            self.n_t[ditch] = self._n_t_ditch
 
-        Mc = self._phi_c_a*self._Sac*(1-self._phi_f_a)*self._rho_s*self._area
-        zed = Maf / Mc
+            K_ditch = 10**(-4.348) / (self._d50_ditch**0.811)
 
-        (greater_than_Mc,) = np.where(Maf > Mc)
-        (less_than_Mc,) = np.where(Maf <= Mc)
+            rows = self.grid.node_y[ditch]
+            _, inv = np.unique(rows, return_inverse=True)
+            n_rows = inv.max() + 1
 
-        self._n_t[greater_than_Mc] = self._n_f
-        self._n_t[less_than_Mc] = self._n_c + zed[less_than_Mc]*(self._n_f - self._n_c) 
+            Q_nodes = self._Q0[ditch]
+            S_nodes = self._slope_safe[ditch]
 
-        y_d8 = ((self._n_t[on_road] * self._unit_discharge[on_road]) / np.sqrt(self._slope_safe[on_road])) ** (3/5)
+            # channel total = thalweg discharge in each row
+            Q_max = np.zeros(n_rows)
+            np.maximum.at(Q_max, inv, Q_nodes)
+            Q_row = Q_max[inv]
 
-        z_eff = z_init[on_road] + y_d8
-        self._topographic_elev[on_road] = z_eff
+            # longitudinal slope = slope at the thalweg node
+            is_thalweg = Q_nodes >= Q_row
+            S_thal = np.full(n_rows, 1e-8)
+            S_thal[inv[is_thalweg]] = S_nodes[is_thalweg]
+            S_row = S_thal[inv]
+
+            is_side = np.zeros(self.grid.number_of_nodes, dtype=bool)
+            is_side[ditch[~is_thalweg]] = True
+
+            R = ((self.n_t[ditch]*Q_row)/np.sqrt((6*S_row)/0.718))**(6/13)
+            self.f_s[ditch] = (self._n_f_ditch/self.n_t[ditch])**(24/13)
+            self.shear_stress[ditch] = self._rho_w*self._g*R*S_row*self.f_s[ditch]
+
+            excess = np.maximum(self.shear_stress[ditch] - self._tau_c_ditch, 0.0)
+            q_s = K_ditch * excess**2.457
+
+            R_n = ((self._n_t_ditch*Q_nodes)/np.sqrt((6*S_nodes)/0.718))**(6/13)
+            tau_n = self._rho_w*self._g*R_n*S_nodes*self.f_s[ditch]
+            q_n = K_ditch * np.maximum(tau_n - self._tau_c_ditch, 0.0)**2.457
+            
+
+            W = np.minimum(np.sqrt((6/0.718)*R), 9*self.grid.dx)
+
+            E[ditch] = np.where(is_thalweg, q_s * W, q_n * self.grid.dx)
+
+        ## ======================================================
+        ## Step 2: Calculate transport capacity and 
+        ## shear stress for road surface
+        ## ======================================================
+        Mc = self._phi_c_a[road]*self._Sac[road]*(1-self._phi_f_a[road])*self._rho_s*self._area
+        zed = np.clip(Maf[road] / Mc, 0.0, 1.0)
+
+        self.n_t[road] = self._n_c + zed*(self._n_f - self._n_c) 
+
+        y_d8 = ((self.n_t[road] * self._unit_discharge[road]) / np.sqrt(self._slope_safe[road])) ** (3/5)
+
+        z_eff = z_init[road] + y_d8
+        self._topographic_elev[road] = z_eff
 
         self._fa.run_one_step()
         self._df.map_depressions()
         Q_flood = self.grid.at_node['surface_water__discharge'].copy()
         q_flood = Q_flood/self.grid.dx
 
-        S_flood = np.maximum(self.grid.at_node['topographic__steepest_slope'], slope_min)
-        y_flood = ((self._n_t[on_road] * q_flood[on_road]) / np.sqrt(S_flood[on_road])) ** (3/5)
+        S_flood = np.maximum(self.grid.at_node['topographic__steepest_slope'][road], slope_min[road])
 
-        ## Step 3: Restore z
-        self._topographic_elev[on_road] = z_init[on_road]
+        self._topographic_elev[road] = z_init[road]
 
-        K = 10**(-4.348) / (self._rho_s * self._d50**0.811)
-        A = self._rho_w * self._g * S_flood**0.7 *\
-            q_flood**0.6 * self._n_f**1.5
+        K_road = 10**(-4.348) / (self._d50**0.811)
+        A_road = self._rho_w * self._g * S_flood**0.7 *\
+            q_flood[road]**0.6 * self._n_f**1.5
 
-        self._shear_stress = A * self._n_t**(-0.9)#(0.6)
-        self._f_s[:] = (self._n_f / self._n_t) ** 1.5
-        excess = self._shear_stress - self._tau_c
+        self.f_s[road] = (self._n_f / self.n_t[road]) ** 1.5
+        self.shear_stress[road] = A_road * self.n_t[road]**(-0.9)
 
-        (excess_more_0,) = np.where(excess > 0.0)
-        (excess_less_0,) = np.where(excess <= 0.0)
+        excess_road  = np.maximum(self.shear_stress[road]  - self._tau_c, 0.0)
 
-        E = np.zeros(len(excess))
-        E[excess_more_0] = K * excess[excess_more_0]**2.457
-        E[excess_less_0] = 0.0
-        avail = Maf / dt + self._sediment_influx
+        E[road]  = K_road  * excess_road**2.457  * self.grid.dx
+        
+        stack_flip_ud = np.flipud(self._node_stack)
+        for node_id in stack_flip_ud:
+            rec = self._receiver_node[node_id]
+            if (q_flood[node_id] > 0) and (rec != node_id):
+                avail = max(Maf[node_id] / dt + sediment_influx[node_id], 0.0)
+                if is_side:
+                    # if is_side[node_id] > 0:
+                        # pass through everything that arrives, plus own stock up to E
+                    out = sediment_influx[node_id] + min(E[node_id], max(Maf[node_id] / dt, 0.0))
+                else:
+                    # road and thalweg: capacity-limited by what is available
+                    out = min(E[node_id], avail)
 
-        for i in range(n_nodes):
-            node_id = stack_flip_ud[i]
-
-            if (self._unit_discharge[node_id] > 0) and (self._receiver_node[node_id] != node_id):
-                sediment_outflux[node_id] = min(E[node_id], avail[node_id])
-                sediment_influx[self._receiver_node[node_id]] += sediment_outflux[node_id]
+                sediment_outflux[node_id] = out
+                sediment_influx[rec] += out
             else:
                 sediment_outflux[node_id] = 0
-        return (sediment_influx-sediment_outflux, sediment_influx)
+
+        return (sediment_influx-sediment_outflux, sediment_influx, sediment_outflux)
 
     ## ======================================================
     ## RK4 single step (fixed dt)
     ## ======================================================
     def rk4_step(self, Maf, dt):
-        k1,s1 = self.dmdt(Maf, dt)
-        k2,s2 = self.dmdt(Maf + 0.5*dt*k1, dt)
-        k3,s3 = self.dmdt(Maf + 0.5*dt*k2, dt)
-        k4,s4 = self.dmdt(Maf + dt*k3, dt)
+        k1,s1,o1 = self.dmdt(Maf, dt)
+        k2,s2,o2 = self.dmdt(Maf + 0.5*dt*k1, dt)
+        k3,s3,o3 = self.dmdt(Maf + 0.5*dt*k2, dt)
+        k4,s4,o4 = self.dmdt(Maf + dt*k3, dt)
         
-        self._sediment_influx[:] = (1/6.0)*(s1 + 2.0*s2 + 2.0*s3 + s4)
+        self.sediment_influx[:] = (1/6.0)*(s1 + 2.0*s2 + 2.0*s3 + s4)
+        self.sediment_outflux[:] =(1/6.0)*(o1 + 2.0*o2 + 2.0*o3 + o4)
+
         return (Maf + (dt/6.0)*(k1 + 2.0*k2 + 2.0*k3 + k4))
 
     def run_one_step(self, dt):
         """Advance solution by time interval dt.
         """
+        road = np.where(self._road_flag==1)[0]
+        ditch = np.where(self._road_flag==0)[0]
+
         self._storm_dt = dt*86400
         self._Sa_init = self._Sa.copy()
 
@@ -382,10 +423,12 @@ class OverlandFlowTransporter(Component):
         ## ADAPTIVE INTEGRATION LOOP
         ## ======================================================
         dt_init = 5000 #sec
-        dt_min  = 500
         
         t = 0
         self._step_dt = dt_init
+
+        self._Q0 = self._discharge.copy()
+        self._S0 = self._slope.copy()
 
         while t < self._storm_dt:
             self._step_dt = min(self._step_dt, self._storm_dt - t)
@@ -393,26 +436,31 @@ class OverlandFlowTransporter(Component):
 
             self._Maf[:] = self.rk4_step(self._Maf, self._step_dt)
 
-            self._Maf[self.grid.nodes[0,:]] -= self._sediment_influx[self.grid.nodes[0,:]]*self._step_dt
-            self._Maf[self.grid.nodes[1:,0]] -= self._sediment_influx[self.grid.nodes[1:,0]]*self._step_dt
-            self._Maf[self.grid.nodes[1:,-1]] -= self._sediment_influx[self.grid.nodes[1:,-1]]*self._step_dt
+            self._Maf[self.grid.nodes[0,:]] -= self.sediment_influx[self.grid.nodes[0,:]]*self._step_dt
+            self._Maf[self.grid.nodes[1:,0]] -= self.sediment_influx[self.grid.nodes[1:,0]]*self._step_dt
+            self._Maf[self.grid.nodes[1:,-1]] -= self.sediment_influx[self.grid.nodes[1:,-1]]*self._step_dt
 
-        Maf_crit = self._phi_c_a*self._d95*(1-self._phi_f_a)*self._rho_s*self._area
+        Maf_crit = self._phi_c_a[road]*self._d95*(1-self._phi_f_a[road])*self._rho_s*self._area
                 
-        (greater_than_Maf_crit,) = np.where(self._Maf > Maf_crit)
-        (less_than_Maf_crit,) = np.where(self._Maf <= Maf_crit)
+        greater_than_Maf_crit = np.where(self._Maf[road] > Maf_crit)[0]
+        less_than_Maf_crit = np.where(self._Maf[road] <= Maf_crit)[0]
 
-        self._Saf[less_than_Maf_crit] = self._Maf[less_than_Maf_crit]/\
-            (self._phi_c_a[less_than_Maf_crit]*(1-self._phi_f_a[less_than_Maf_crit])*self._rho_s*self._area)
-        self._Saf[greater_than_Maf_crit] = (self._Maf[greater_than_Maf_crit]/\
-            ((1-self._phi_f_a[greater_than_Maf_crit])*self._rho_s*self._area)\
-            + self._d95*((1-self._phi_c_a[greater_than_Maf_crit])/\
-            (1-self._phi_f_a[greater_than_Maf_crit])))*(1/(self._phi_c_a[greater_than_Maf_crit] + 1))
+        gt = road[greater_than_Maf_crit]
+        lt = road[less_than_Maf_crit]
+
+        self._Saf[lt] = self._Maf[lt]/\
+            (self._phi_c_a[lt]*(1-self._phi_f_a[lt])*self._rho_s*self._area)
+        self._Saf[gt] = (self._Maf[gt]/\
+            ((1-self._phi_f_a[gt])*self._rho_s*self._area)\
+            + self._d95*((1-self._phi_c_a[gt])/\
+            (1-self._phi_f_a[gt])))*(1/(self._phi_c_a[gt] + 1))
+
+        self._Saf[ditch] = self._Maf[ditch]/((1-self._phi_f_a[ditch])*self._rho_s*self._area)
 
         self._Sa[:] = np.maximum(self._Sac, self._Saf)
         
-        self._Maf_plot.append(self._Maf[self.grid.nodes[self._row, :]]/self._Mac[self.grid.nodes[self._row, :]])
-        self._t_plot.append(t)
+        self.Maf_plot.append(self._Maf[self.grid.nodes[self._row, 9:]]/self._Mac[self.grid.nodes[self._row, 9:]])
+        self.t_plot.append(t)
 
         self._topographic_elev += (
             self._Sa - self._Sa_init

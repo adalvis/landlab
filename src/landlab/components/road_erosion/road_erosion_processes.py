@@ -308,6 +308,11 @@ class TruckPassErosion(Component):
         self._long_harm = long_var_harmonics
         self._long_phase = long_var_phases
 
+        self._road_flag = grid.at_node["flag"]
+        road = np.where(self._road_flag==1)[0]
+        ditch = np.where(self._road_flag==0)[0]
+
+
         #Get porosity as fields for each layer
         if "phi_c_a" in grid.at_node:
             self._phi_c_a = grid.at_node["phi_c_a"]
@@ -401,7 +406,8 @@ class TruckPassErosion(Component):
             self._Sac = grid.add_zeros(
                 "active__depth_coarse", at="node", dtype=float
             )
-            self._Sac[:] = self._d95
+            self._Sac[road] = self._d95
+            self._Sac[ditch] = 0
 
         if "active__depth_fines" in grid.at_node:
             self._Saf = grid.at_node["active__depth_fines"]
@@ -420,10 +426,10 @@ class TruckPassErosion(Component):
 
         if "active__mass_fines" in grid.at_node:
             self._Maf = grid.at_node["active__mass_fines"]
-            Maf_crit = self._phi_c_a*self._d95*(1-self._phi_f_a)*self._rho_s*self._area
+            Maf_crit = self._phi_c_a[road]*self._d95*(1-self._phi_f_a[road])*self._rho_s*self._area
 
-            (greater_than_Maf_crit,) = np.where(self._Maf > Maf_crit)
-            (less_than_Maf_crit,) = np.where(self._Maf <= Maf_crit)
+            (greater_than_Maf_crit,) = np.where(self._Maf[road] > Maf_crit)
+            (less_than_Maf_crit,) = np.where(self._Maf[road] <= Maf_crit)
 
             self._Saf[less_than_Maf_crit] = self._Maf[less_than_Maf_crit]/\
                 (self._phi_c_a[less_than_Maf_crit]*(1-self._phi_f_a[less_than_Maf_crit])*self._rho_s*self._area)
@@ -437,11 +443,13 @@ class TruckPassErosion(Component):
             self._Maf = grid.add_zeros(
                 "active__mass_fines", at="node", dtype=float
             )
-            self._Saf[:] = self._F_af0*self._Sac
+            self._Saf[road] = self._F_af0[road]*self._Sac[road]
             if self._long_var in ("F_af0", "all"):
-                self._Saf[:] *= self._faf0_longitudinal_factor()
+                self._Saf[road] *= self._faf0_longitudinal_factor()
+            self._Saf[ditch] = self._F_af0[ditch]*self._d95
             self._Sa[:] = np.maximum(self._Sac, self._Saf)
-            self._Maf[:] = self._Saf[:]*(1-self._phi_f_a[:])*self._rho_s*self._area*self._phi_c_a[:]
+            self._Maf[road] = self._Saf[road]*(1-self._phi_f_a[road])*self._rho_s*self._area*self._phi_c_a[road]
+            self._Maf[ditch] = self._Saf[ditch]*(1-self._phi_f_a[ditch])*self._rho_s*self._area
 
         # Initialize output fields
         self.initialize_output_fields()
